@@ -7,3 +7,5 @@ models/*.json
 __pycache__/
 .ipynb_checkpoints/
 .venv/
+venv/
+demo/live_session_log.csv
