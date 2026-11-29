@@ -9,5 +9,3 @@ __pycache__/
 .venv/
 venv/
 demo/live_session_log.csv
-venv/
-demo/live_session_log.csv
