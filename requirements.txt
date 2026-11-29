@@ -1,0 +1,6 @@
+joblib==1.6.0
+mediapipe==1.2.0
+numpy==2.5.5
+opencv_contrib_python==4.13.0.92
+opencv_python==5.0.0.93
+pandas==3.1.1
