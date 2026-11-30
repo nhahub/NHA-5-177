@@ -1,8 +1,14 @@
+# versions copied from the project's requirements.txt (the .pkl needs the same scikit-learn),
+# with the desktop OpenCV builds swapped for the headless one and CPU-only torch for hosting
+--extra-index-url https://download.pytorch.org/whl/cpu
+streamlit>=1.50
+streamlit-webrtc>=0.64
+av
+plotly
 joblib==1.6.0
 mediapipe==1.2.0
 numpy==2.5.5
-opencv_contrib_python==4.13.0.92
-opencv_python==4.13.0.92
+opencv-python-headless==4.13.0.92
 pandas==3.1.1
 scikit-learn==1.9.1
 torch==2.15.0
