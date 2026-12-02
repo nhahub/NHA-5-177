@@ -13,4 +13,5 @@ pandas==3.1.1
 scikit-learn==1.9.1
 torch==2.15.0
 torchvision==0.29.2
-ultralytics==8.4.218
+ultralytics==8.4.218streamlit==1.67.0
+streamlit-webrtc==0.79.1

@@ -8,6 +8,10 @@ deployed server. The blocking loops of the original demo (face check ->
 calibration -> monitoring) are re-written as a per-frame state machine.
 
 EXPERIMENTAL demo, NOT a validated safety device.
+
+Speed changes vs the first version: YOLO runs in its own thread (never blocks the video),
+torch uses 1 thread, the gamma table is vectorised, the camera asks for 480x360 @15 fps,
+and the dashboard no longer rebuilds the whole session log / CSV every second.
 """
 import html
 import io
@@ -90,6 +94,9 @@ LUMA_CHANGE_FRAC = 0.40
 ML_WINDOW_S = 10.0       # live ML window is time based, so it does not depend on the stream fps
 ML_MIN_SPAN_S = 8.0
 ML_MIN_FRAMES = 50
+UI_STATUS_EVERY_S = 1.0     # status panel refresh (was 0.5)
+UI_DETAILS_EVERY_S = 2.0    # charts / events refresh (was 1.0)
+CAM_W, CAM_H, CAM_FPS = 480, 360, 15   # keep fps >= 15: blink features depend on it
 HIST_MAX = 600           # 5 Hz * 120 s for the live charts
 LOG_MAX = 12000          # ~40 min of the 5 Hz session log
 
@@ -227,6 +234,7 @@ def load_yolo():
     try:
         import torch
         from ultralytics import YOLO
+        torch.set_num_threads(1)   # avoid fighting MediaPipe / Streamlit for the CPU
         model = YOLO(str(YOLO_PATH))
         if getattr(model, "task", "classify") != "classify":
             return None, None, []
@@ -273,18 +281,39 @@ class DriverMonitor(VideoProcessorBase):
         self.counts = dict(microsleep=0, away=0, distracted=0, not_visible=0, drowsy=0, yawn=0, caution=0)
         self.prof, self.prof_note, self.session_start = None, "", time.time()
         self.notice = ""
+        self.ms_sensor = self.ms_step = 0.0
+        # YOLO worker: the video thread drops the latest frame here and never waits for the result
+        self._alive = True
+        self._yolo_in, self._yolo_out = None, None
+        self._yolo_evt = threading.Event()
+        if self.yolo is not None:
+            threading.Thread(target=self._yolo_loop, daemon=True).start()
         self._start_face_check()
 
+    def _yolo_loop(self):
+        while self._alive:
+            self._yolo_evt.wait(0.5)
+            self._yolo_evt.clear()
+            img, self._yolo_in = self._yolo_in, None
+            if img is None:
+                continue
+            try:
+                self._yolo_out = run_yolo(self.yolo, self.yolo_dev, img)
+            except Exception as e:
+                self._yolo_out = e
+
     # ---- thread-safe read for the UI
-    def read_state(self):
+    def read_state(self, with_log=False):
+        """The log (up to 12000 rows) is only copied when asked for."""
         with self.lock:
             return (dict(self.snapshot), list(self.history), list(self.events),
-                    dict(self.counts), list(self.log), self.error)
+                    dict(self.counts), list(self.log) if with_log else [], self.error)
 
     def _publish(self, snap):
         snap["fps"] = self.fps
         snap["ml_loaded"] = self.ml is not None
         snap["yolo_names"] = self.yolo_names
+        snap["ms_sensor"], snap["ms_step"] = self.ms_sensor, self.ms_step
         with self.lock:
             self.snapshot = snap
 
@@ -317,7 +346,7 @@ class DriverMonitor(VideoProcessorBase):
         self.luma_ema = luma if self.luma_ema is None else 0.9 * self.luma_ema + 0.1 * luma
         x = min(max(self.luma_ema / 255.0, 0.02), 0.98)
         gamma = float(np.clip(np.log(0.5) / np.log(x), 0.4, 2.5))
-        lut = np.array([((i / 255.0) ** gamma) * 255 for i in range(256)], dtype=np.uint8)
+        lut = (((np.arange(256) / 255.0) ** gamma) * 255).astype(np.uint8)
         lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
         lab[..., 0] = self.clahe.apply(cv2.LUT(lab[..., 0], lut))
         enh = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
@@ -375,7 +404,10 @@ class DriverMonitor(VideoProcessorBase):
             inst = 1.0 / max(now - self._last_frame_t, 1e-3)
             self.fps = inst if self.fps == 0 else 0.9 * self.fps + 0.1 * inst
         self._last_frame_t = now
+        t0 = time.perf_counter()
         m = self._analyze(img, now)
+        self.ms_sensor = (time.perf_counter() - t0) * 1000
+        t1 = time.perf_counter()
         if self.recalibrate_flag:
             self.recalibrate_flag = False
             self.notice = ""
@@ -386,6 +418,7 @@ class DriverMonitor(VideoProcessorBase):
             self._step_calibrate(img, m)
         else:
             self._step_monitor(img, m)
+        self.ms_step = (time.perf_counter() - t1) * 1000
 
     # ---- step 1: face check
     def _step_face_check(self, img, m):
@@ -450,18 +483,22 @@ class DriverMonitor(VideoProcessorBase):
         dyaw = dpitch = np.nan
         away_dir = None
 
-        # behaviour (distraction) classifier, every Nth frame, on the raw frame (before any drawing)
+        # behaviour (distraction) classifier: the frame is handed to the YOLO thread every Nth frame
+        # (copy, because this frame gets drawn on below); the last finished result is picked up here
         use_yolo = self.yolo is not None and c.get("use_yolo", True) and not s.yolo_failed
         s.frame_i += 1
-        if use_yolo and s.frame_i % YOLO_EVERY_N == 0:
-            try:
-                s.beh_probs, s.beh_ms = run_yolo(self.yolo, self.yolo_dev, img)
-                top = int(np.argmax(s.beh_probs))
-                s.beh_cls, s.beh_conf = self.yolo_names[top], float(s.beh_probs[top])
-            except Exception as e:
-                s.yolo_failed = True
-                s.beh_cls, s.beh_conf, s.beh_probs = "safe_driving", 0.0, None
-                self.error = f"YOLO disabled: {e}"
+        if use_yolo and s.frame_i % YOLO_EVERY_N == 0 and self._yolo_in is None:
+            self._yolo_in = img.copy()
+            self._yolo_evt.set()
+        out, self._yolo_out = self._yolo_out, None
+        if use_yolo and isinstance(out, Exception):
+            s.yolo_failed = True
+            s.beh_cls, s.beh_conf, s.beh_probs = "safe_driving", 0.0, None
+            self.error = f"YOLO disabled: {out}"
+        elif use_yolo and out is not None:
+            s.beh_probs, s.beh_ms = out
+            top = int(np.argmax(s.beh_probs))
+            s.beh_cls, s.beh_conf = self.yolo_names[top], float(s.beh_probs[top])
         if not use_yolo:
             s.beh_cls, s.beh_conf, s.beh_probs = "safe_driving", 0.0, None
         is_distract = use_yolo and (s.beh_cls in DISTRACT_CLASSES) and (s.beh_conf >= c["yolo_conf"])
@@ -640,6 +677,8 @@ class DriverMonitor(VideoProcessorBase):
             notice=""))
 
     def on_ended(self):
+        self._alive = False
+        self._yolo_evt.set()
         try:
             self.lm.close()
         except Exception:
@@ -759,8 +798,8 @@ with col_video:
         key="driver-monitor",
         mode=WebRtcMode.SENDRECV,
         video_processor_factory=DriverMonitor,
-        media_stream_constraints={"video": {"width": {"ideal": 640}, "height": {"ideal": 480},
-                                            "frameRate": {"ideal": 20}}, "audio": False},
+        media_stream_constraints={"video": {"width": {"ideal": CAM_W}, "height": {"ideal": CAM_H},
+                                            "frameRate": {"ideal": CAM_FPS}}, "audio": False},
         rtc_configuration=rtc_config(),
         async_processing=True,
     )
@@ -772,7 +811,7 @@ if proc is not None:
         proc.recalibrate_flag = True
 
 
-@st.fragment(run_every=0.5)
+@st.fragment(run_every=UI_STATUS_EVERY_S)
 def status_panel(proc, cfg):
     if proc is None:
         banner("Camera is off", "Press START under the video to begin.", PALETTE["idle"])
@@ -818,7 +857,8 @@ def status_panel(proc, cfg):
 
     if snap.get("lighting"):
         st.warning(snap["lighting"])
-    st.caption(f"{snap.get('fps', 0):.0f} fps processed" + (f" | brightness {snap['luma']:.0f}" if "luma" in snap else ""))
+    st.caption(f"{snap.get('fps', 0):.0f} fps processed | sensor {snap.get('ms_sensor', 0):.0f} ms, "
+               f"rest {snap.get('ms_step', 0):.0f} ms per frame" + (f" | brightness {snap['luma']:.0f}" if "luma" in snap else ""))
 
     # browser alarm: audio element exists for ~1 s after each beep so autoplay fires once per beep
     if (st.session_state.get("sound_on") and snap.get("alert")
@@ -830,7 +870,7 @@ with col_status:
     status_panel(proc, cfg)
 
 
-@st.fragment(run_every=1.0)
+@st.fragment(run_every=UI_DETAILS_EVERY_S)
 def details(proc, cfg):
     if proc is None:
         return
@@ -866,18 +906,30 @@ def details(proc, cfg):
             st.caption("No events yet.")
 
     with tab_session:
-        if log:
-            ldf = pd.DataFrame(log, columns=LOG_COLS + ["p_" + n for n in snap["yolo_names"]])
+        # built only on click: a DataFrame + CSV of up to 12000 rows every refresh made the app slower over time
+        if st.button("Build session summary and CSV", key="build_csv"):
+            _, _, _, _, log, _ = proc.read_state(with_log=True)
+            if log:
+                ldf = pd.DataFrame(log, columns=LOG_COLS + ["p_" + n for n in snap["yolo_names"]])
+                st.session_state["session_summary"] = dict(
+                    duration=ldf["t_s"].iloc[-1] / 60, mean_p=ldf["p_drowsy"].mean(),
+                    max_perclos=ldf["perclos"].max(), face=ldf["face_found"].mean(),
+                    csv=ldf.to_csv(index=False).encode())
+            else:
+                st.session_state.pop("session_summary", None)
+        ss = st.session_state.get("session_summary")
+        if ss:
             s1, s2, s3, s4 = st.columns(4)
-            s1.metric("Duration", f"{ldf['t_s'].iloc[-1] / 60:.1f} min")
-            s2.metric("Mean p(drowsy)", fmt(ldf["p_drowsy"].mean() * 100, ".0f") + " %")
-            s3.metric("Max PERCLOS", fmt(ldf["perclos"].max() * 100, ".1f") + " %")
-            s4.metric("Face visible", f"{ldf['face_found'].mean() * 100:.0f} %")
-            st.download_button("Download session log (CSV)", ldf.to_csv(index=False).encode(),
+            s1.metric("Duration", f"{ss['duration']:.1f} min")
+            s2.metric("Mean p(drowsy)", fmt(ss["mean_p"] * 100, ".0f") + " %")
+            s3.metric("Max PERCLOS", fmt(ss["max_perclos"] * 100, ".1f") + " %")
+            s4.metric("Face visible", f"{ss['face'] * 100:.0f} %")
+            st.download_button("Download session log (CSV)", ss["csv"],
                                file_name="live_session_log.csv", mime="text/csv")
-            st.caption("Logged at 5 Hz, same columns as the demo's `live_session_log.csv` (plus one p_<class> column per behaviour).")
+            st.caption("Snapshot from the moment you pressed the button. Logged at 5 Hz, same columns as the demo's "
+                       "`live_session_log.csv` (plus one p_<class> column per behaviour).")
         else:
-            st.caption("Nothing logged yet.")
+            st.caption("Press the button to build a summary and CSV of the session so far.")
 
     with tab_cal:
         p = snap["profile"]
