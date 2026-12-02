@@ -1,4 +1,4 @@
-# versions copied from the project's requirements.txt (the .pkl needs the same scikit-learn),
+﻿# versions copied from the project's requirements.txt (the .pkl needs the same scikit-learn),
 # with the desktop OpenCV builds swapped for the headless one and CPU-only torch for hosting
 --extra-index-url https://download.pytorch.org/whl/cpu
 streamlit>=1.50
@@ -13,5 +13,7 @@ pandas==3.1.1
 scikit-learn==1.9.1
 torch==2.15.0
 torchvision==0.29.2
-ultralytics==8.4.218streamlit==1.67.0
+ultralytics==8.4.218
+streamlit==1.67.0
 streamlit-webrtc==0.79.1
+
