@@ -88,6 +88,9 @@ RECOVER_S = 3.0
 BEEP_EVERY_S = 2.0
 
 P_DROWSY_HIGH = 0.65
+DROZY_NOTE = ("The p(drowsy) gauge comes from the DROZY lapse model, a documented negative result "
+              "(AUC about 0.57 vs 0.60 for a time-in-test baseline). It is a soft caution only. "
+              "Red alerts come from the rule-based timers.")
 LUMA_DARK, LUMA_BRIGHT = 45, 215
 LUMA_CHANGE_FRAC = 0.40
 
@@ -617,10 +620,10 @@ class DriverMonitor(VideoProcessorBase):
             state, level, color = f"WARNING: yawning detected (MAR {m['mar']:.2f})", "warn", ORANGE
         elif caution:
             tag = "ELEVATED RISK" if p_drowsy >= P_DROWSY_HIGH else "CAUTION"
-            state, level, color = f"{tag} | p(drowsy) = {p_drowsy * 100:.0f}%", "warn", ORANGE
+            state, level, color = f"{tag} | experimental p(drowsy) = {p_drowsy * 100:.0f}%", "warn", ORANGE
         else:
             p_str = f"{p_drowsy * 100:.0f}%" if has_p else "collecting data..."
-            state, level, color = f"OK | p(drowsy) = {p_str}", "ok", GREEN
+            state, level, color = f"OK | experimental p(drowsy) = {p_str}", "ok", GREEN
 
         # event log (one entry each time the active condition changes)
         key = alert_key or (f"LOOKING {away_dir.upper()}" if away_warn else
@@ -706,7 +709,7 @@ def gauge(p, caution, high):
     fig = go.Figure(go.Indicator(
         mode="gauge+number", value=(p * 100) if ready else 0,
         number={"suffix": "%", "valueformat": ".0f"},
-        title={"text": "p(drowsy)" if ready else "p(drowsy) - collecting data"},
+        title={"text": "p(drowsy), experimental" if ready else "p(drowsy), experimental - collecting data"},
         gauge={"axis": {"range": [0, 100]}, "bar": {"color": "rgba(100,116,139,0.95)", "thickness": 0.28},
                "steps": [{"range": [0, caution * 100], "color": "rgba(31,138,76,0.35)"},
                          {"range": [caution * 100, high * 100], "color": "rgba(201,122,18,0.40)"},
@@ -835,6 +838,7 @@ def status_panel(proc, cfg):
     else:
         banner(snap["state"], "Alarm active" if snap["alert"] else "Monitoring", PALETTE[snap["level"]])
         st.plotly_chart(gauge(snap["p_drowsy"], cfg["p_caution"], P_DROWSY_HIGH), key="gauge")
+        st.caption(DROZY_NOTE)
         if not snap["ml_loaded"]:
             st.info("ML model not found: showing rule-based alarms only.")
         elif snap["ml_progress"] < 1:
