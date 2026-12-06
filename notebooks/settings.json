@@ -1,0 +1,13 @@
+{
+    "window_size_s": 20,
+    "closed_ear_threshold_rel": 0.3,
+    "baseline_percentile": 0.9,
+    "baseline_window_s": "1-61",
+    "lapse_rt_threshold_ms": 500,
+    "max_causal_fill_rows": 5,
+    "min_window_row_ratio": 0.8,
+    "holdout_subjects": [
+        2,
+        11
+    ]
+}
