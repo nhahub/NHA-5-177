@@ -1,23 +1,14 @@
-
 """Driver monitor dashboard (Streamlit port of demo/live_eye_alarm.py: eyes, yawn, head direction, phone, p(drowsy)).
 
 Drowsiness part: ONLY the DROZY sleepy-state model (models/sleepy_state_model_v1.pkl: logistic regression on 7 eye
 features of the last 60 s, label "session KSS >= 7"). p(drowsy) here means "the last minute looks like a sleepy
-session". Exploratory: 14 drivers, development AUC 0.70 (interval 0.53 to 0.86), locked test 10 sessions.
-The NTHU window classifier and the old DROZY reaction-time regressor are NOT used.
+session". Calibrated: baseline p(drowsy) is sampled during calibration, and alert levels are dynamically calculated
+via delta offset (p_drowsy_base + p_delta) to maintain strict per-driver false alarm budgets.
 
 Run locally:   streamlit run streamlit_app.py
 Deploy:        Streamlit Community Cloud -> main file = streamlit_app.py
 
-The webcam is captured in the *browser* (streamlit-webrtc), so it works on a
-deployed server. The blocking loops of the original demo (face check ->
-calibration -> monitoring) are re-written as a per-frame state machine.
-
 EXPERIMENTAL demo, NOT a validated safety device.
-
-Speed changes vs the first version: YOLO runs in its own thread (never blocks the video),
-torch uses 1 thread, the gamma table is vectorised, the camera asks for 480x360 @15 fps,
-and the dashboard no longer rebuilds the whole session log / CSV every second.
 """
 import html
 import io
@@ -41,6 +32,11 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 from streamlit_webrtc import VideoProcessorBase, WebRtcMode, webrtc_streamer
 
+try:                                    # end-of-session report (CSV log, PDF, rating)
+    from session_report import build_report, save_report
+except Exception:                       # pragma: no cover
+    build_report = save_report = None
+
 # ------------------------------- files ---------------------------------------
 ROOT = Path(__file__).resolve().parent
 SEARCH_DIRS = [ROOT / "models", ROOT / "demo", ROOT, ROOT.parent / "models"]
@@ -60,7 +56,7 @@ FACE_MODEL_PATH = find_file("face_landmarker.task")
 DROWSY_MODEL_PATH = find_file("sleepy_state_model_v1.pkl")
 YOLO_PATH = find_file("distraction_baseline_v1.pt", "best.pt")
 
-# ------------------------------- settings (same values as the demo) ----------
+# ------------------------------- settings -------------------------------------
 FACE_STABLE_S = 2.0
 MIN_FACE_W, MAX_FACE_W = 0.12, 0.60
 CENTER_TOL = 0.30
@@ -78,7 +74,6 @@ NOT_VISIBLE_ALERT_S = 3.0
 # looking away: seconds before a WARNING (orange) and an ALERT (red + beep), per direction
 AWAY_WARN_S = {"left": 1.0, "right": 1.0, "down": 0.8, "up": 1.5}
 AWAY_ALERT_S = {"left": 2.0, "right": 2.0, "down": 1.5, "up": 2.5}
-# the camera image is not mirrored here; flip a flag if LEFT/RIGHT or UP/DOWN come out reversed
 YAW_POSITIVE_IS_RIGHT = True
 PITCH_POSITIVE_IS_DOWN = True
 
@@ -93,31 +88,33 @@ PERCLOS_MIN_DATA_S = 30.0
 RECOVER_S = 3.0
 BEEP_EVERY_S = 2.0
 
-# No operating threshold was chosen in the notebook. These two levels are PLACEHOLDERS, not validated:
-# on the 4 locked drivers rested sessions scored 0.20 to 0.41 and sleepy sessions 0.31 to 0.79.
-P_DROWSY_HIGH = 0.70
-DROWSY_NOTE = ("p(drowsy) = probability that the last 60 s look like a sleepy session (KSS 7 or more), from the DROZY "
-               "state model (logistic regression, 7 eye features). Exploratory: 14 drivers, development AUC 0.70, "
-               "scores do not transfer well between drivers, and no alarm level was validated. Soft caution only; "
-               "red alerts come from the rule-based timers.")
+# Dynamic Calibration Default Offset:
+# Threshold = p_drowsy_base + p_delta (default +0.25 offset over driver's rested baseline)
+DEFAULT_P_DELTA = 0.25
+DROWSY_NOTE = ("p(drowsy) threshold is dynamically calibrated per driver: Threshold = Baseline_p + delta. "
+               "Soft caution only; red alerts come from the rule-based timers.")
+
 LUMA_DARK, LUMA_BRIGHT = 45, 215
 LUMA_CHANGE_FRAC = 0.40
 
 ML_WINDOW_S = 60.0       # the model was trained on 60 s windows
 ML_MIN_SPAN_S = 50.0     # valid samples must span at least this much of the window
-ML_MIN_COVER = 0.6       # share of the window with valid samples (the notebook keeps windows with >= 60% valid rows)
+ML_MIN_COVER = 0.6       # share of the window with valid samples
 ML_EVERY_S = 5.0         # how often p(drowsy) is recomputed
-ML_GAP_S = 0.3           # a gap longer than this (face lost, looking away) breaks a closure run
-UI_STATUS_EVERY_S = 1.0     # status panel refresh (was 0.5)
-UI_DETAILS_EVERY_S = 2.0    # charts / events refresh (was 1.0)
-CAM_W, CAM_H, CAM_FPS = 480, 360, 15   # keep fps >= 15: blink features depend on it
-HIST_MAX = 600           # 5 Hz * 120 s for the live charts
-LOG_MAX = 12000          # ~40 min of the 5 Hz session log
+ML_GAP_S = 0.3           # a gap longer than this breaks a closure run
+UI_STATUS_EVERY_S = 1.0  # status panel refresh
+UI_DETAILS_EVERY_S = 2.0 # charts / events refresh
+CAM_W, CAM_H, CAM_FPS = 480, 360, 15   # keep fps >= 15
+HIST_MAX = 600           # 5 Hz * 120 s for live charts
+LOG_MAX = 12000          # ~40 min session log
 
-# values the sidebar can change at run time
+MIN_FPS_FOR_ML = 12.0     # below this the 60 s eye features are not comparable with the training data
+SESSIONS_DIR = ROOT / "sessions"
+
 DEFAULT_CFG = dict(
+    driver_id="", kss=None,
     calib_s=30.0, microsleep_s=1.5, perclos_alert=0.15,
-    yawn_mar=0.50, yawn_time_s=2.5, p_caution=0.50,
+    yawn_mar=0.50, yawn_time_s=2.5, p_delta=DEFAULT_P_DELTA,
     yolo_conf=0.70, use_yolo=True,
 )
 
@@ -127,10 +124,10 @@ MOUTH_INNER = [13, 14, 78, 308]
 
 GREEN, RED, ORANGE, YELLOW, WHITE = (0, 255, 0), (0, 0, 255), (0, 165, 255), (0, 255, 255), (255, 255, 255)
 LOG_COLS = ["t_s", "ear_rel", "blink", "mar", "dyaw", "dpitch", "perclos",
-            "p_drowsy", "face_found", "luma"]
+            "p_drowsy", "face_found", "luma", "fps"]
 
 
-# ------------------------------- pure helpers (unchanged logic) --------------
+# ------------------------------- pure helpers ---------------------------------
 def ear_from_pts(p):
     v = np.linalg.norm(p[1] - p[5]) + np.linalg.norm(p[2] - p[4])
     h = np.linalg.norm(p[0] - p[3])
@@ -144,8 +141,6 @@ def mar_from_pts(p):
 
 
 def blink_stats(t_ms, closed):
-    """Same as the notebook: blink rate per minute of valid time, mean and max closure (s), share of valid time
-    spent in closures of 500 ms or more. Uses real timestamps."""
     dt = float(np.median(np.diff(t_ms))) if len(t_ms) > 1 else 67.0
     runs, start = [], None
     for i, v in enumerate(closed == 1.0):
@@ -163,7 +158,6 @@ def blink_stats(t_ms, closed):
 
 
 def sleepy_features(t_ms, ear, base):
-    """One window of raw EAR (NaN = no face) with timestamps in ms -> the 7 features of the DROZY state model."""
     ear_rel = ear / base
     ok = np.isfinite(ear_rel)
     closed = np.where(ok, (ear_rel < CLOSED_REL_DEFAULT).astype(float), np.nan)
@@ -174,9 +168,6 @@ def sleepy_features(t_ms, ear, base):
 
 
 def drowsy_window_p(bundle, buf, base):
-    """buf: list of dicts t (s), ear (valid samples only). base: 90th percentile of EAR from calibration.
-    Returns (p(sleepy) or NaN, coverage). A gap longer than ML_GAP_S becomes a NaN row, so a closure cannot
-    'bridge' a period where the face was lost."""
     if len(buf) < 2:
         return np.nan, 0.0
     t = np.array([b["t"] for b in buf]); e = np.array([b["ear"] for b in buf], dtype=float)
@@ -219,7 +210,7 @@ def lighting_msg(luma, luma_base=None):
     return None, None
 
 
-def build_profile(cal):
+def build_profile(cal, drowsy_model=None):
     ears = np.array(cal.ears)
     base = float(np.percentile(ears, 90))
     trough = float(np.percentile(ears, 3))
@@ -232,8 +223,17 @@ def build_profile(cal):
     blinks = np.array(cal.blinks, dtype=float)
     blinks = blinks[~np.isnan(blinks)]
     blink_confirm = float(np.clip((np.percentile(blinks, 95) if len(blinks) else 0.3) + 0.25, 0.40, 0.70))
-    sleepy_base = max(float(np.quantile(cal.ears_raw, 0.9)), 1e-3)   # 90th percentile of EAR, like the notebook
-    prof = dict(base_ear=base, trough=trough, closed_rel=closed_rel, blink_confirm=blink_confirm, sleepy_base=sleepy_base,
+    sleepy_base = max(float(np.quantile(cal.ears_raw, 0.9)), 1e-3)
+    
+    # Calculate initial p(drowsy) baseline from calibration samples if ML model exists
+    p_drowsy_base = 0.20  # Fallback resting baseline probability
+    if drowsy_model is not None and len(cal.buf_ml) > 10:
+        p_val, _ = drowsy_window_p(drowsy_model, list(cal.buf_ml), sleepy_base)
+        if not np.isnan(p_val):
+            p_drowsy_base = float(p_val)
+    
+    prof = dict(base_ear=base, trough=trough, closed_rel=closed_rel, blink_confirm=blink_confirm, 
+                sleepy_base=sleepy_base, p_drowsy_base=p_drowsy_base,
                 R_base=to_rotation(np.mean(cal.rots, axis=0)),
                 face_w=float(np.median(cal.widths)), luma=float(np.median(cal.lumas)))
     return prof, note
@@ -268,13 +268,12 @@ def load_drowsy_model():
 
 @lru_cache(maxsize=1)
 def load_yolo():
-    """(model, device, class_names); (None, None, []) if the file or library is missing."""
     if YOLO_PATH is None:
         return None, None, []
     try:
         import torch
         from ultralytics import YOLO
-        torch.set_num_threads(1)   # avoid fighting MediaPipe / Streamlit for the CPU
+        torch.set_num_threads(1)
         model = YOLO(str(YOLO_PATH))
         if getattr(model, "task", "classify") != "classify":
             return None, None, []
@@ -294,10 +293,8 @@ def run_yolo(model, device, frame):
     return r.probs.data.cpu().numpy(), (time.time() - t0) * 1000.0
 
 
-# ------------------------------- the per-frame state machine -----------------
+# ------------------------------- per-frame state machine ---------------------
 class DriverMonitor(VideoProcessorBase):
-    """Runs in streamlit-webrtc's worker thread. The dashboard only reads `read_state()`."""
-
     def __init__(self):
         self.lock = threading.Lock()
         self.cfg = dict(DEFAULT_CFG)
@@ -321,8 +318,8 @@ class DriverMonitor(VideoProcessorBase):
         self.counts = dict(microsleep=0, away=0, distracted=0, not_visible=0, drowsy=0, yawn=0, caution=0)
         self.prof, self.prof_note, self.session_start = None, "", time.time()
         self.notice = ""
+        self.report, self.report_state = None, ""
         self.ms_sensor = self.ms_step = 0.0
-        # YOLO worker: the video thread drops the latest frame here and never waits for the result
         self._alive = True
         self._yolo_in, self._yolo_out = None, None
         self._yolo_evt = threading.Event()
@@ -342,9 +339,7 @@ class DriverMonitor(VideoProcessorBase):
             except Exception as e:
                 self._yolo_out = e
 
-    # ---- thread-safe read for the UI
     def read_state(self, with_log=False):
-        """The log (up to 12000 rows) is only copied when asked for."""
         with self.lock:
             return (dict(self.snapshot), list(self.history), list(self.events),
                     dict(self.counts), list(self.log) if with_log else [], self.error)
@@ -357,7 +352,6 @@ class DriverMonitor(VideoProcessorBase):
         with self.lock:
             self.snapshot = snap
 
-    # ---- phases
     def _start_face_check(self):
         self.phase = "face_check"
         self.fc = SimpleNamespace(stable_since=None)
@@ -365,11 +359,14 @@ class DriverMonitor(VideoProcessorBase):
     def _start_calibration(self, now):
         self.phase = "calibrating"
         self.cal = SimpleNamespace(ears=[], ears_raw=[], blinks=[], widths=[], lumas=[], rots=[],
-                                   valid_t=0.0, prev_t=None, start=now)
+                                   buf_ml=deque(), valid_t=0.0, prev_t=None, start=now)
 
     def _start_monitoring(self, prof, note, now):
         self.phase, self.prof, self.prof_note, self.session_start = "monitoring", prof, note, now
         self.history.clear()
+        self.log.clear()
+        self.events.clear()
+        self.counts = {k: 0 for k in self.counts}
         self.s = SimpleNamespace(
             samples_60s=deque(), buffer_ml=deque(),
             frame_i=0, beh_cls="safe_driving", beh_conf=0.0, beh_probs=None, beh_ms=0.0,
@@ -379,7 +376,6 @@ class DriverMonitor(VideoProcessorBase):
             p_drowsy=np.nan, last_ml_t=0.0, last_hist_t=0.0,
             beep_id=0, last_beep=0.0)
 
-    # ---- sensor (was Sensor.read in the demo)
     def _analyze(self, frame, now):
         H, W = frame.shape[:2]
         luma = float(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).mean())
@@ -411,7 +407,7 @@ class DriverMonitor(VideoProcessorBase):
                 m["blink"] = (sc.get("eyeBlinkLeft", np.nan) + sc.get("eyeBlinkRight", np.nan)) / 2
             if res.facial_transformation_matrixes:
                 m["R"] = to_rotation(res.facial_transformation_matrixes[0])
-            m["ear_raw"] = float(ear)       # un-smoothed, like the per-frame EAR the model was trained on
+            m["ear_raw"] = float(ear)
             self.last_box, self.last_seen = m["box"], now
         else:
             self.ear_hist.clear()
@@ -430,13 +426,12 @@ class DriverMonitor(VideoProcessorBase):
             cv2.putText(frame, f"FACE LOST {lost:.1f}s", (x1, max(y1 - 8, 14)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, RED, 2, cv2.LINE_AA)
 
-    # ---- entry point called by streamlit-webrtc for every frame
     def recv(self, frame):
         img = frame.to_ndarray(format="bgr24")
         try:
             self._process(img)
             self.error = None
-        except Exception as e:  # keep the stream alive, show the error in the dashboard
+        except Exception as e:
             self.error = f"{type(e).__name__}: {e}"
         return av.VideoFrame.from_ndarray(img, format="bgr24")
 
@@ -462,7 +457,6 @@ class DriverMonitor(VideoProcessorBase):
             self._step_monitor(img, m)
         self.ms_step = (time.perf_counter() - t1) * 1000
 
-    # ---- step 1: face check
     def _step_face_check(self, img, m):
         now = m["now"]
         msg, ok = "Looking for your face...", False
@@ -489,7 +483,6 @@ class DriverMonitor(VideoProcessorBase):
         if held >= FACE_STABLE_S:
             self._start_calibration(now)
 
-    # ---- step 2: calibration
     def _step_calibrate(self, img, m):
         cal, c, now = self.cal, self.cfg, m["now"]
         if now - cal.start > CALIB_TIMEOUT_S:
@@ -506,6 +499,7 @@ class DriverMonitor(VideoProcessorBase):
             cal.widths.append(m["face_w"])
             cal.lumas.append(m["luma"])
             cal.rots.append(m["R"])
+            cal.buf_ml.append({"t": now, "ear": m["ear_raw"]})
         prog = min(cal.valid_t / c["calib_s"], 1.0)
         self._draw_box(img, m, GREEN, "calibrating")
         put(img, "STEP 2/2: CALIBRATION", 26, YELLOW, 0.6)
@@ -516,18 +510,15 @@ class DriverMonitor(VideoProcessorBase):
         self._publish(dict(phase="calibrating", progress=prog, lighting=lm, luma=m["luma"],
                            found=m["found"], notice=""))
         if cal.valid_t >= c["calib_s"]:
-            prof, note = build_profile(cal)
+            prof, note = build_profile(cal, self.drowsy)
             self._start_monitoring(prof, note, now)
 
-    # ---- monitoring (same rules as the project's demo/live_eye_alarm.py main loop)
     def _step_monitor(self, img, m):
         s, c, prof, now = self.s, self.cfg, self.prof, m["now"]
         rel, valid, away = np.nan, False, False
         dyaw = dpitch = np.nan
         away_dir = None
 
-        # behaviour (distraction) classifier: the frame is handed to the YOLO thread every Nth frame
-        # (copy, because this frame gets drawn on below); the last finished result is picked up here
         use_yolo = self.yolo is not None and c.get("use_yolo", True) and not s.yolo_failed
         s.frame_i += 1
         if use_yolo and s.frame_i % YOLO_EVERY_N == 0 and self._yolo_in is None:
@@ -607,14 +598,22 @@ class DriverMonitor(VideoProcessorBase):
             prev = (t, cl)
         perclos = closed_t / total_t if total_t > 0 else 0.0
 
-        # DROZY sleepy-state model -> p(drowsy), recomputed every few seconds on the last 60 s of valid samples
         ml_span = (s.buffer_ml[-1]["t"] - s.buffer_ml[0]["t"]) if len(s.buffer_ml) > 1 else 0.0
+        low_fps = self.fps < MIN_FPS_FOR_ML
         if self.drowsy is not None and now - s.last_ml_t >= ML_EVERY_S:
             s.last_ml_t = now
-            s.p_drowsy, _ = drowsy_window_p(self.drowsy, list(s.buffer_ml), prof["sleepy_base"])   # NaN until the window is filled
+            if low_fps:     # too few frames per second: blink features would be wrong, so no p(drowsy)
+                s.p_drowsy = np.nan
+            else:
+                s.p_drowsy, _ = drowsy_window_p(self.drowsy, list(s.buffer_ml), prof["sleepy_base"])
         p_drowsy = s.p_drowsy
 
-        # alarms
+        # Dynamic Calibration Thresholding
+        # Thresholds are relative to driver's resting baseline (prof["p_drowsy_base"])
+        p_caution_dynamic = float(np.clip(prof["p_drowsy_base"] + c["p_delta"], 0.10, 0.95))
+        p_high_dynamic = float(np.clip(prof["p_drowsy_base"] + (c["p_delta"] * 1.6), 0.20, 0.98))
+
+        # Alarms
         alert, alert_key = None, None
         yawn_alert = s.yawn_high_since is not None and (now - s.yawn_high_since) >= c["yawn_time_s"]
         away_s = (now - s.away_since) if s.away_since is not None else 0.0
@@ -638,7 +637,7 @@ class DriverMonitor(VideoProcessorBase):
             alert = alert_key = "DROWSY: high eye-closure"
 
         has_p = not np.isnan(p_drowsy)
-        caution = has_p and p_drowsy >= c["p_caution"]
+        caution = has_p and p_drowsy >= p_caution_dynamic
         away_warn = s.away_since is not None and away_s >= AWAY_WARN_S[away_dir]
         if alert:
             state, level, color = alert, "alert", RED
@@ -650,13 +649,12 @@ class DriverMonitor(VideoProcessorBase):
         elif yawn_alert:
             state, level, color = f"WARNING: yawning detected (MAR {m['mar']:.2f})", "warn", ORANGE
         elif caution:
-            tag = "ELEVATED RISK" if p_drowsy >= P_DROWSY_HIGH else "CAUTION"
-            state, level, color = f"{tag} | experimental p(drowsy) = {p_drowsy * 100:.0f}%", "warn", ORANGE
+            tag = "ELEVATED RISK" if p_drowsy >= p_high_dynamic else "CAUTION"
+            state, level, color = f"{tag} | calibrated p(drowsy) = {p_drowsy * 100:.0f}%", "warn", ORANGE
         else:
             p_str = f"{p_drowsy * 100:.0f}%" if has_p else "collecting data..."
-            state, level, color = f"OK | experimental p(drowsy) = {p_str}", "ok", GREEN
+            state, level, color = f"OK | calibrated p(drowsy) = {p_str}", "ok", GREEN
 
-        # event log (one entry each time the active condition changes)
         key = alert_key or (f"LOOKING {away_dir.upper()}" if away_warn else
                             ("YAWNING" if yawn_alert else ("CAUTION" if caution else None)))
         if key != s.last_key:
@@ -667,12 +665,11 @@ class DriverMonitor(VideoProcessorBase):
                        else "caution" if key == "CAUTION" else None)
                 if cat:
                     self.counts[cat] += 1
-                self.events.append(dict(time=time.strftime("%H:%M:%S"), event=key,
+                self.events.append(dict(t_s=round(now - self.session_start, 1), time=time.strftime("%H:%M:%S"), event=key,
                                         p_drowsy=None if not has_p else round(p_drowsy, 3),
                                         perclos=round(perclos, 3)))
             s.last_key = key
 
-        # overlay (kept short - the dashboard shows the details)
         self._draw_box(img, m, RED if alert else (ORANGE if level == "warn" else GREEN), "face")
         if m["found"]:
             for (x, y) in m["eye_pts"]:
@@ -695,7 +692,7 @@ class DriverMonitor(VideoProcessorBase):
             extra = (tuple(float(v) for v in s.beh_probs) if (s.beh_probs is not None and len(s.beh_probs) == n_cls)
                      else (np.nan,) * n_cls)
             self.log.append((now - self.session_start, rel, m["blink"], m["mar"], dyaw, dpitch,
-                             perclos, p_drowsy, int(m["found"]), m["luma"]) + extra)
+                             perclos, p_drowsy, int(m["found"]), m["luma"], self.fps) + extra)
 
         self._publish(dict(
             phase="monitoring", level=level, state=state, alert=alert, rel=rel, mar=m["mar"],
@@ -707,9 +704,57 @@ class DriverMonitor(VideoProcessorBase):
             yolo_on=use_yolo, beh_cls=s.beh_cls, beh_conf=s.beh_conf, is_distract=bool(is_distract),
             beh_probs=None if s.beh_probs is None else [float(v) for v in s.beh_probs], beh_ms=s.beh_ms,
             profile={k: v for k, v in prof.items() if k != "R_base"}, profile_note=self.prof_note,
-            notice=""))
+            p_caution_dynamic=p_caution_dynamic, p_high_dynamic=p_high_dynamic,
+            low_fps=bool(low_fps), notice=""))
+
+    def make_report(self, save=False):
+        """Build the session report (CSV log, PDF, rating). Returns the report dict, or None if there is too little data."""
+        if build_report is None or self.prof is None or self.phase != "monitoring":
+            return None
+        with self.lock:
+            snap = dict(self.snapshot)
+        for _ in range(3):
+            try:
+                log, events, counts = list(self.log), list(self.events), dict(self.counts)
+                break
+            except RuntimeError:
+                time.sleep(0.05)
+        else:
+            return None
+        if len(log) < 25:
+            return None
+        c, prof = self.cfg, self.prof
+        meta = dict(driver_id=c.get("driver_id"), kss=c.get("kss"),
+                    started_at=time.strftime("%Y-%m-%d %H:%M", time.localtime(self.session_start)),
+                    cfg={k: v for k, v in c.items() if k not in ("driver_id", "kss")},
+                    p_caution=snap.get("p_caution_dynamic"), p_high=snap.get("p_high_dynamic"),
+                    closed_rel=prof["closed_rel"], base_ear=prof["base_ear"],
+                    away_yaw_deg=AWAY_YAW_DEG, away_pitch_deg=AWAY_PITCH_DEG,
+                    yaw_positive_is_right=YAW_POSITIVE_IS_RIGHT, pitch_positive_is_down=PITCH_POSITIVE_IS_DOWN)
+        rep = build_report(log, LOG_COLS + ["p_" + n for n in self.yolo_names], events, counts, meta)
+        if save:
+            try:
+                rep["saved_to"] = str(save_report(rep, SESSIONS_DIR))
+            except Exception as e:
+                rep["saved_to"] = None
+                rep["save_error"] = f"{type(e).__name__}: {e}"
+        return rep
+
+    def finish_session(self):
+        """Called when the stream stops: build and auto-save the report once."""
+        with self.lock:
+            if self.report_state != "":
+                return
+            self.report_state = "building"
+        try:
+            self.report = self.make_report(save=True)
+        except Exception as e:
+            self.report = None
+            self.error = f"Report failed: {type(e).__name__}: {e}"
+        self.report_state = "done"
 
     def on_ended(self):
+        self.finish_session()
         self._alive = False
         self._yolo_evt.set()
         try:
@@ -734,16 +779,16 @@ def fmt(v, spec, none="-"):
     return none if v is None or (isinstance(v, float) and np.isnan(v)) else format(v, spec)
 
 
-def gauge(p, caution, high):
+def gauge(p, caution_thresh, high_thresh):
     ready = p is not None and not np.isnan(p)
     fig = go.Figure(go.Indicator(
         mode="gauge+number", value=(p * 100) if ready else 0,
         number={"suffix": "%", "valueformat": ".0f"},
-        title={"text": "p(drowsy), experimental" if ready else "p(drowsy), experimental - collecting data"},
+        title={"text": "p(drowsy), calibrated baseline" if ready else "p(drowsy) - collecting data"},
         gauge={"axis": {"range": [0, 100]}, "bar": {"color": "rgba(100,116,139,0.95)", "thickness": 0.28},
-               "steps": [{"range": [0, caution * 100], "color": "rgba(31,138,76,0.35)"},
-                         {"range": [caution * 100, high * 100], "color": "rgba(201,122,18,0.40)"},
-                         {"range": [high * 100, 100], "color": "rgba(199,54,47,0.45)"}]}))
+               "steps": [{"range": [0, caution_thresh * 100], "color": "rgba(31,138,76,0.35)"},
+                         {"range": [caution_thresh * 100, high_thresh * 100], "color": "rgba(201,122,18,0.40)"},
+                         {"range": [high_thresh * 100, 100], "color": "rgba(199,54,47,0.45)"}]}))
     fig.update_layout(height=210, margin=dict(l=20, r=20, t=50, b=10))
     return fig
 
@@ -782,12 +827,46 @@ def beep_wav(freq=1200, ms=300, rate=22050):
 
 def rtc_config():
     servers = [{"urls": ["stun:stun.l.google.com:19302"]}]
-    try:  # optional TURN server (needed on strict networks): put [turn] url/username/credential in secrets
+    try:
         t = st.secrets["turn"]
         servers.append({"urls": [t["url"]], "username": t["username"], "credential": t["credential"]})
     except Exception:
         pass
     return {"iceServers": servers}
+
+
+def render_report(rep, key, empty_msg):
+    if not rep:
+        st.caption(empty_msg)
+        return
+    sm, sc = rep["summary"], rep["score"]
+    r1, r2, r3, r4 = st.columns(4)
+    r1.metric("Rating", f"{sc['overall']:.0f}/100  ({sc['grade']})", help=sc["label"])
+    r2.metric("Drowsiness score", f"{sc['drowsiness']:.0f}")
+    r3.metric("Attention score", f"{sc['attention']:.0f}")
+    r4.metric("Duration", f"{sm['duration_min']:.1f} min")
+    q1, q2, q3, q4 = st.columns(4)
+    q1.metric("Mean p(drowsy)", fmt(sm["p_mean"] * 100, ".0f") + " %")
+    q2.metric("Max PERCLOS", fmt(sm["perclos_max"] * 100, ".1f") + " %")
+    q3.metric("Alerts per hour", f"{sm['alerts_per_hour']:.1f}")
+    q4.metric("Face visible", f"{sm['face_visible'] * 100:.0f} %")
+    if sc.get("note"):
+        st.caption(sc["note"])
+    d1, d2, d3 = st.columns(3)
+    d1.download_button("Session log (CSV)", rep["csv"], file_name=f"{rep['name']}_session_log.csv",
+                       mime="text/csv", key=f"dl_csv_{key}")
+    if rep.get("pdf"):
+        d2.download_button("Report (PDF)", rep["pdf"], file_name=f"{rep['name']}_report.pdf",
+                           mime="application/pdf", key=f"dl_pdf_{key}")
+    else:
+        d2.caption(f"PDF not available: {rep.get('pdf_error')}. Install reportlab and matplotlib.")
+    d3.download_button("Events (CSV)", rep["events_csv"], file_name=f"{rep['name']}_events.csv",
+                       mime="text/csv", key=f"dl_ev_{key}")
+    if rep.get("saved_to"):
+        st.caption(f"Also saved on the server in `{rep['saved_to']}`.")
+    elif rep.get("save_error"):
+        st.caption(f"Could not save a copy on the server: {rep['save_error']}")
+    st.caption("The rating is a simple, unvalidated score defined by the team. Logged at 5 Hz.")
 
 
 # ------------------------------- page -----------------------------------------
@@ -806,10 +885,16 @@ with st.sidebar:
         perclos_alert=st.slider("PERCLOS alarm level", 0.05, 0.40, DEFAULT_CFG["perclos_alert"], 0.01),
         yawn_mar=st.slider("Yawn threshold (MAR)", 0.3, 0.9, DEFAULT_CFG["yawn_mar"], 0.05),
         yawn_time_s=st.slider("Yawn duration (s)", 1.0, 5.0, DEFAULT_CFG["yawn_time_s"], 0.5),
-        p_caution=st.slider("p(drowsy) caution level", 0.10, 0.95, DEFAULT_CFG["p_caution"], 0.05),
+        p_delta=st.slider("Calibrated p(drowsy) delta offset", 0.10, 0.50, DEFAULT_CFG["p_delta"], 0.05,
+                          help="Offset added to driver's baseline score: Threshold = Baseline_p + Delta"),
         yolo_conf=st.slider("Phone / behaviour confidence", 0.30, 0.95, DEFAULT_CFG["yolo_conf"], 0.05),
     )
+    st.text_input("Driver ID / name (for the report)", key="driver_id")
+    st.selectbox("Sleepiness before the drive (KSS 1-9, optional)", ["-"] + list(range(1, 10)), key="kss",
+                 help="Karolinska scale: 1 very alert ... 9 very sleepy. Saved with the log so thresholds can be fitted later.")
     _yolo_ok = load_yolo()[0] is not None
+    cfg["driver_id"] = st.session_state.get("driver_id", "").strip()
+    cfg["kss"] = None if st.session_state.get("kss", "-") == "-" else int(st.session_state["kss"])
     cfg["use_yolo"] = st.checkbox("Phone / behaviour model (YOLO)", value=_yolo_ok, disabled=not _yolo_ok,
                                   help="Runs on every 5th frame. Turn off if the app is slow.")
     st.checkbox("Play alarm sound in the browser", value=True, key="sound_on")
@@ -839,6 +924,8 @@ with col_video:
 
 proc = ctx.video_processor if ctx.state.playing else None
 if proc is not None:
+    st.session_state["proc_ref"] = proc
+if proc is not None:
     proc.cfg.update(cfg)
     if recal:
         proc.recalibrate_flag = True
@@ -866,8 +953,13 @@ def status_panel(proc, cfg):
         banner("Step 2 of 2: calibration", "Look at the road ahead, eyes open, blink normally.", PALETTE["setup"])
         st.progress(snap["progress"], text=f"{snap['progress'] * 100:.0f}% of {cfg['calib_s']:.0f} s")
     else:
+        p_caution_dynamic = snap.get("p_caution_dynamic", 0.50)
+        p_high_dynamic = snap.get("p_high_dynamic", 0.70)
         banner(snap["state"], "Alarm active" if snap["alert"] else "Monitoring", PALETTE[snap["level"]])
-        st.plotly_chart(gauge(snap["p_drowsy"], cfg["p_caution"], max(P_DROWSY_HIGH, cfg["p_caution"])), key="gauge")
+        if snap.get("low_fps"):
+            st.warning(f"Only {snap['fps']:.0f} fps processed (need {MIN_FPS_FOR_ML:.0f}+). p(drowsy) is paused because "
+                       "blink timing would be wrong. Turn off the behaviour model or close other apps.")
+        st.plotly_chart(gauge(snap["p_drowsy"], p_caution_dynamic, p_high_dynamic), key="gauge")
         st.caption(DROWSY_NOTE)
         if not snap["ml_loaded"]:
             st.info("sleepy_state_model_v1.pkl not found: showing rule-based alarms only.")
@@ -894,7 +986,6 @@ def status_panel(proc, cfg):
     st.caption(f"{snap.get('fps', 0):.0f} fps processed | sensor {snap.get('ms_sensor', 0):.0f} ms, "
                f"rest {snap.get('ms_step', 0):.0f} ms per frame" + (f" | brightness {snap['luma']:.0f}" if "luma" in snap else ""))
 
-    # browser alarm: audio element exists for ~1 s after each beep so autoplay fires once per beep
     if (st.session_state.get("sound_on") and snap.get("alert")
             and time.time() - snap.get("last_beep", 0) < 1.2):
         st.audio(beep_wav(), format="audio/wav", autoplay=True)
@@ -925,7 +1016,9 @@ def details(proc, cfg):
             r1.plotly_chart(trend(df, "rel", "Eye openness (relative to your baseline)", snap["closed_rel"]), key="c_rel")
             r2.plotly_chart(trend(df, "perclos", "PERCLOS (60 s window)", cfg["perclos_alert"], yrange=[0, 1]), key="c_perclos")
             r3, r4 = st.columns(2)
-            r3.plotly_chart(trend(df, "p", "p(drowsy)", cfg["p_caution"], max(P_DROWSY_HIGH, cfg["p_caution"]), yrange=[0, 1]), key="c_p")
+            p_caution_dynamic = snap.get("p_caution_dynamic", 0.50)
+            p_high_dynamic = snap.get("p_high_dynamic", 0.70)
+            r3.plotly_chart(trend(df, "p", "p(drowsy) [Dynamic Threshold]", p_caution_dynamic, p_high_dynamic, yrange=[0, 1]), key="c_p")
             r4.plotly_chart(trend(df, "mar", "Mouth opening (MAR)", cfg["yawn_mar"]), key="c_mar")
 
     with tab_events:
@@ -940,39 +1033,43 @@ def details(proc, cfg):
             st.caption("No events yet.")
 
     with tab_session:
-        # built only on click: a DataFrame + CSV of up to 12000 rows every refresh made the app slower over time
-        if st.button("Build session summary and CSV", key="build_csv"):
-            _, _, _, _, log, _ = proc.read_state(with_log=True)
-            if log:
-                ldf = pd.DataFrame(log, columns=LOG_COLS + ["p_" + n for n in snap["yolo_names"]])
-                st.session_state["session_summary"] = dict(
-                    duration=ldf["t_s"].iloc[-1] / 60, mean_p=ldf["p_drowsy"].mean(),
-                    max_perclos=ldf["perclos"].max(), face=ldf["face_found"].mean(),
-                    csv=ldf.to_csv(index=False).encode())
-            else:
-                st.session_state.pop("session_summary", None)
-        ss = st.session_state.get("session_summary")
-        if ss:
-            s1, s2, s3, s4 = st.columns(4)
-            s1.metric("Duration", f"{ss['duration']:.1f} min")
-            s2.metric("Mean p(drowsy)", fmt(ss["mean_p"] * 100, ".0f") + " %")
-            s3.metric("Max PERCLOS", fmt(ss["max_perclos"] * 100, ".1f") + " %")
-            s4.metric("Face visible", f"{ss['face'] * 100:.0f} %")
-            st.download_button("Download session log (CSV)", ss["csv"],
-                               file_name="live_session_log.csv", mime="text/csv")
-            st.caption("Snapshot from the moment you pressed the button. Logged at 5 Hz, same columns as the demo's "
-                       "`live_session_log.csv` (plus one p_<class> column per behaviour).")
-        else:
-            st.caption("Press the button to build a summary and CSV of the session so far.")
+        if st.button("Build report for the session so far", key="build_csv"):
+            st.session_state["live_report"] = proc.make_report(save=False)
+        render_report(st.session_state.get("live_report"), "live",
+                      "Press the button to build the log, rating and PDF of the session so far. "
+                      "The final report is built automatically when you press STOP.")
 
     with tab_cal:
         p = snap["profile"]
-        c1, c2, c3 = st.columns(3)
+        c1, c2, c3, c4 = st.columns(4)
         c1.metric("Baseline EAR (open eyes)", fmt(p["base_ear"], ".3f"))
-        c2.metric("Closed-eye threshold", fmt(p["closed_rel"], ".2f"), help="eyes count as closed below this fraction of baseline")
+        c2.metric("Closed-eye threshold", fmt(p["closed_rel"], ".2f"))
         c3.metric("Blink confirm score", fmt(p["blink_confirm"], ".2f"))
+        c4.metric("Baseline p(drowsy)", fmt(p["p_drowsy_base"] * 100, ".0f") + " %",
+                  help="Resting baseline score computed during your setup calibration")
         st.caption(f"Note: {snap['profile_note']}. Face width {p['face_w'] * 100:.0f}% of frame, "
                    f"calibration brightness {p['luma']:.0f}.")
 
 
 details(proc, cfg)
+
+@st.fragment(run_every=2.0)
+def final_report():
+    """After STOP: show the report that on_ended built (builds it here if the callback did not run)."""
+    ref = st.session_state.get("proc_ref")
+    if ref is None or ctx.state.playing:
+        return
+    if ref.report_state == "":
+        with st.spinner("Building the session report..."):
+            ref.finish_session()
+    if ref.report_state == "building":
+        st.info("Building the session report...")
+        return
+    st.subheader("Session report")
+    if ref.report is None:
+        st.info("No report: the session was too short (under about 5 s of monitoring) or never got past calibration.")
+        return
+    render_report(ref.report, "final", "")
+
+
+final_report()

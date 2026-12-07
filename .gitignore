@@ -11,3 +11,7 @@ venv/
 demo/live_session_log.csv
 
 datasets/
+
+sessions/
+
+sessions/
